@@ -1,27 +1,21 @@
 #!/bin/bash
 # Regression test for openvswitch-switch.ovs-vswitchd.service's ExecStart:
-# a failed flow restore must not be treated as a successful start.
+# a saved-flows snapshot that cannot be replayed must not keep ovs-vswitchd
+# down (PCD-12749).
 #
-# Before this fix: ExecStart ran "$OVS_SAVED_FLOWS" (now "sh
-# "$OVS_SAVED_FLOWS""), unconditionally deleted it, and unconditionally
-# cleared flow-restore-wait right after - regardless of whether the restore
-# actually succeeded. A failed restore (the saved script now starts with
-# "set -e", so a real failure inside it is no longer masked by "rm -rf
-# $workdir" succeeding as the script's last command either) was therefore
-# indistinguishable from the outside: vswitchd ended up looking fully
-# started, flow-restore-wait cleared, with whatever partial table the
-# script got through before dying - and the one artifact that could explain
-# why was already deleted.
+# The unit used to fail ExecStart on a failed replay, leave
+# flow-restore-wait set, and keep the script in place "to retry on the next
+# start". A snapshot is a fixed file, so every retry failed the same way:
+# Restart=on-failure used up its start limit in about a second and
+# ovs-vswitchd stayed down until the file was removed by hand.
 #
-# A second bug followed from the first fix's own remedy: it *moved* the
-# failed script to .failed for diagnosis, which meant the *next* ExecStart -
-# whether from Restart=on-failure or a manual retry - found nothing at
-# $OVS_SAVED_FLOWS, skipped the restore block entirely as if there were
-# simply nothing to restore, and fell straight through to clearing
-# flow-restore-wait and exiting 0. Reproduced directly: a second invocation
-# right after the first failure exited successfully without restoring
-# anything. Fixed by *copying* the failure for diagnosis instead of moving
-# it, so the next attempt genuinely retries the same restore.
+# What ExecStart must do instead on a failed replay:
+#   - still succeed, so the daemon stays up;
+#   - clear flow-restore-wait, so the daemon handles packets and the
+#     controller's reinstalled flows take effect;
+#   - move the script aside to .failed: kept for inspection, never replayed
+#     again;
+#   - log the failure.
 #
 # This extracts the literal ExecStart= command out of the real .service
 # file (so a future edit to the unit is exercised as written, not
@@ -74,14 +68,19 @@ flow_restore_wait_cleared() {
 RUNDIR="$WORKDIR/run/openvswitch"
 mkdir -p "$RUNDIR"
 SAVED_FLOWS="$RUNDIR/vswitchd-saved-flows.sh"
-# A saved-flows script that fails partway through, as a real one would if
-# e.g. replace-flows was rejected - set -e (from the ovs-save fix) means
-# this exits non-zero instead of limping on to a trailing success.
+# A saved-flows script shaped like the ones ovs-save generates, whose
+# restore of one bridge fails as a real one would if e.g. replace-flows was
+# rejected, so the script as a whole exits non-zero.
 cat > "$SAVED_FLOWS" <<'EOF'
+rc=0
+(
 set -e
 echo "this command succeeds"
 false
 echo "this must never run"
+)
+[ $? -eq 0 ] || { echo "flow restore failed for bridge br0" >&2; rc=1; }
+[ $rc -eq 0 ]
 EOF
 chmod 644 "$SAVED_FLOWS"   # deliberately not executable: it's read via
                             # "sh", never exec'd directly (see the fix for
@@ -95,12 +94,18 @@ exec_start=$(printf '%s' "$exec_start" \
     | sed -e "s#/usr/bin/ovs-vsctl#$FAKEBIN/ovs-vsctl#g" \
           -e "s#/usr/share/openvswitch/scripts/ovs-ctl#$FAKEBIN/ovs-ctl#g")
 
+run_exec_start() {
+    env \
+        OVS_CTL_OPTS="" \
+        OVS_SAVED_FLOWS="$SAVED_FLOWS" \
+        PATH="$FAKEBIN:/bin:/usr/bin" \
+        sh -c "$exec_start"
+}
+
+cp "$SAVED_FLOWS" "$WORKDIR/original-snapshot"
+
 exec_start_rc=0
-env \
-    OVS_CTL_OPTS="" \
-    OVS_SAVED_FLOWS="$SAVED_FLOWS" \
-    PATH="$FAKEBIN:/bin:/usr/bin" \
-    sh -c "$exec_start" || exec_start_rc=$?
+run_exec_start || exec_start_rc=$?
 
 echo "--- ovs-vsctl calls ---"
 cat "$VSCTL_LOG"
@@ -108,38 +113,32 @@ echo "--- logger calls ---"
 cat "$LOGGER_LOG"
 echo "-----------------------"
 
-if [ "$exec_start_rc" -eq 0 ]; then
-    echo "FAIL: ExecStart exited 0 despite the flow-restore script failing -" \
-         "a failed restore is being reported as a successful start." >&2
+if [ "$exec_start_rc" -ne 0 ]; then
+    echo "FAIL: ExecStart exited $exec_start_rc because the flow-restore" \
+         "script failed - systemd would mark the start failed and" \
+         "ovs-vswitchd would not stay up." >&2
     exit 1
 fi
-echo "PASS: ExecStart propagated the restore failure (exit $exec_start_rc)."
+echo "PASS: ExecStart succeeds even though the restore failed."
 
-if flow_restore_wait_cleared "$VSCTL_LOG"; then
-    echo "FAIL: flow-restore-wait was cleared despite the restore failing -" \
-         "ofproto is left believing it's fully converged on a broken table." >&2
+if ! flow_restore_wait_cleared "$VSCTL_LOG"; then
+    echo "FAIL: flow-restore-wait was left set after the failed restore -" \
+         "ovs-vswitchd would handle no packets until it is cleared by hand." >&2
     exit 1
 fi
-echo "PASS: flow-restore-wait was left set after the failed restore."
+echo "PASS: flow-restore-wait was cleared after the failed restore."
 
-if [ ! -e "$SAVED_FLOWS" ]; then
-    echo "FAIL: the saved-flows script was removed from its live path after" \
-         "a failed restore - the next start has nothing left to retry and" \
-         "will silently skip straight to 'success'." >&2
+if [ -e "$SAVED_FLOWS" ]; then
+    echo "FAIL: the failed saved-flows script is still at its live path -" \
+         "the next start would replay the same broken snapshot again." >&2
     exit 1
 fi
-if [ ! -e "$SAVED_FLOWS.failed" ]; then
-    echo "FAIL: expected a copy of the failed script preserved at" \
+if ! cmp -s "$WORKDIR/original-snapshot" "$SAVED_FLOWS.failed"; then
+    echo "FAIL: expected the failed script preserved unchanged at" \
          "$SAVED_FLOWS.failed" >&2
     exit 1
 fi
-if ! cmp -s "$SAVED_FLOWS" "$SAVED_FLOWS.failed"; then
-    echo "FAIL: $SAVED_FLOWS.failed does not match the live script it was" \
-         "supposedly copied from" >&2
-    exit 1
-fi
-echo "PASS: the saved-flows script stays live for retry, with a copy at" \
-     ".failed for inspection."
+echo "PASS: the failed script was moved to .failed and is no longer live."
 
 if ! grep -q 'failed' "$LOGGER_LOG"; then
     echo "FAIL: no diagnostic logged for the restore failure" >&2
@@ -147,58 +146,53 @@ if ! grep -q 'failed' "$LOGGER_LOG"; then
 fi
 echo "PASS: the restore failure was logged."
 
-# --- Part 2: the actual reproduction - retry the exact same (still-broken) ---
-# --- restore immediately, the way Restart=on-failure or a manual retry    ---
-# --- would, and confirm it does NOT silently "succeed".                   ---
+# --- Part 2: the next start (a restart by systemd or by hand, with no new ---
+# --- snapshot taken) must be an ordinary clean start: nothing to replay,  ---
+# --- nothing armed, and the .failed copy must not be picked up again.     ---
 : > "$VSCTL_LOG"
 : > "$LOGGER_LOG"
 
 retry_rc=0
-env \
-    OVS_CTL_OPTS="" \
-    OVS_SAVED_FLOWS="$SAVED_FLOWS" \
-    PATH="$FAKEBIN:/bin:/usr/bin" \
-    sh -c "$exec_start" || retry_rc=$?
+run_exec_start || retry_rc=$?
 
-if [ "$retry_rc" -eq 0 ]; then
-    echo "FAIL: retrying ExecStart with the same still-broken saved-flows" \
-         "script exited 0 - this is the exact bug: a retry that skips the" \
-         "restore entirely and reports success." >&2
+if [ "$retry_rc" -ne 0 ]; then
+    echo "FAIL: the start after a failed restore exited $retry_rc" >&2
     exit 1
 fi
-echo "PASS: retrying with the same broken script still fails (exit $retry_rc)," \
-     "not a silent success."
-if flow_restore_wait_cleared "$VSCTL_LOG"; then
-    echo "FAIL: flow-restore-wait was cleared on the retry despite the" \
-         "restore still failing." >&2
+if grep -q 'flow-restore-wait=true$' "$VSCTL_LOG" \
+        && grep -q -- 'set open_vswitch' "$VSCTL_LOG"; then
+    echo "FAIL: the start after a failed restore armed flow-restore-wait" \
+         "again although there is no live snapshot to replay." >&2
+    cat "$VSCTL_LOG" >&2
     exit 1
 fi
-echo "PASS: flow-restore-wait is still left set on the retry."
+if [ -s "$LOGGER_LOG" ]; then
+    echo "FAIL: the start after a failed restore logged a failure again -" \
+         "the .failed copy must not be replayed:" >&2
+    cat "$LOGGER_LOG" >&2
+    exit 1
+fi
+echo "PASS: the next start is clean and does not replay the failed snapshot."
 
-# --- Part 3: whatever caused the failure is now resolved (a later package ---
-# --- fix, a transient condition clearing) - the *next* retry must be able ---
-# --- to genuinely succeed, not be permanently wedged by the .failed copy. ---
+# --- Part 3: a later stop/start cycle publishes a fresh snapshot that     ---
+# --- replays fine: it must be restored and all leftovers cleaned up.      ---
 : > "$VSCTL_LOG"
 cat > "$SAVED_FLOWS" <<'EOF'
-set -e
 echo "restore step ran"
 EOF
 
 happy_rc=0
-env \
-    OVS_CTL_OPTS="" \
-    OVS_SAVED_FLOWS="$SAVED_FLOWS" \
-    PATH="$FAKEBIN:/bin:/usr/bin" \
-    sh -c "$exec_start" || happy_rc=$?
+run_exec_start || happy_rc=$?
 
 if [ "$happy_rc" -ne 0 ]; then
     echo "FAIL: ExecStart exited $happy_rc for a restore script that succeeded" >&2
     exit 1
 fi
-echo "PASS: ExecStart exits 0 once a retried restore actually succeeds."
+echo "PASS: ExecStart exits 0 when a later restore succeeds."
 
 if [ -e "$SAVED_FLOWS" ] || [ -e "$SAVED_FLOWS.failed" ]; then
-    echo "FAIL: the saved-flows script should be deleted after a successful restore" >&2
+    echo "FAIL: the saved-flows script and the old .failed copy should both" \
+         "be deleted after a successful restore" >&2
     exit 1
 fi
 echo "PASS: the saved-flows script is cleaned up after a successful restore."

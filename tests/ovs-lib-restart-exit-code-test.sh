@@ -9,13 +9,12 @@
 # failed flow/meter/group restore (e.g. OFPERR_OFPMMFC_INVALID_METER) was
 # therefore invisible to whatever called restart().
 #
-# Also covers a second bug on the same code path: even once the exit status
-# above correctly propagated, flow_restore_complete() (the "we are done,
-# clear other_config:flow-restore-wait" signal to ofproto) was called
-# unconditionally, before ever looking at restore_rc. A caller checking the
-# exit code - which is all the first bug's fix covers - still saw a failed
-# reload, but ofproto itself had already been told to proceed normally over
-# whatever partial table the failed restore left behind.
+# Also covers what happens to other_config:flow-restore-wait on that path.
+# flow_restore_complete() must run even when the restore failed (PCD-12749):
+# while the flag is set ovs-vswitchd handles no packets, and nothing else
+# clears it, so skipping it after a failed restore leaves the host
+# forwarding nothing until someone intervenes. The failure is reported
+# through the exit status instead.
 #
 # Part 1 sources the real ovs-lib.in directly with no-op stand-ins for the
 # caller-provided hooks (stop_ovsdb etc. - normally supplied by ovs-ctl.in,
@@ -100,15 +99,15 @@ if [ "$restart_rc" -eq 0 ]; then
 fi
 echo "PASS: restart() propagated restore_flows' failure (rc=$restart_rc)."
 
-if flow_restore_wait_cleared "$VSCTL_LOG"; then
-    echo "FAIL: flow_restore_complete ran despite restore_flows failing -" \
-         "ofproto was told to proceed normally over a broken table." >&2
+if ! flow_restore_wait_cleared "$VSCTL_LOG"; then
+    echo "FAIL: flow_restore_complete did not run after restore_flows" \
+         "failed - flow-restore-wait stays set and ovs-vswitchd handles no" \
+         "packets until someone clears it by hand." >&2
     exit 1
 fi
-echo "PASS: restart() left flow-restore-wait set after the failed restore."
+echo "PASS: restart() cleared flow-restore-wait even though the restore failed."
 
-# Confirm the fix didn't just stop calling flow_restore_complete altogether -
-# it has to still run, and clear the guard, on an actual successful restore.
+# And the ordinary case: a successful restore clears the guard and returns 0.
 : > "$VSCTL_LOG"
 PASSING_SCRIPT="$WORKDIR/pass.sh"
 printf '#!/bin/sh\nexit 0\n' > "$PASSING_SCRIPT"

@@ -207,12 +207,26 @@ save_flows () {
         #     between only makes those dumps a harmless superset of what
         #     the flows need, and a retry never reuses a stale dump.
         #   - Flows are dumped a second time afterwards.  If the two flow
-        #     dumps are identical the table did not change while the other
-        #     dumps were read, which is as good as an atomic snapshot.
+        #     dumps differ, the table was certainly being rewritten while
+        #     the other dumps were read.
         #   - Every group, meter and tun_metadata field the flows refer to
         #     must be in the dumps, and so must every group that another
         #     group's buckets refer to: a group chained to a missing group
         #     passes the flow check but cannot be restored either.
+        #
+        # None of this makes the capture atomic. The dumps share no
+        # transaction, so identical flow dumps and resolved references only
+        # rule out the inconsistencies they can see: a change that is made
+        # and undone between the two flow dumps, or a group or meter whose
+        # contents change while the flows stay the same, goes unnoticed, and
+        # a capture taken part-way through a rewrite can be self-consistent
+        # and still incomplete. The checks make an unreplayable snapshot
+        # unlikely, not impossible. What makes that safe is the restore
+        # side: a snapshot that fails to replay is set aside and the daemon
+        # starts without it (see openvswitch-switch.ovs-vswitchd.service).
+        # A guaranteed-consistent capture would need the controller to hold
+        # its writes for the duration, or snapshot support inside
+        # ovs-vswitchd.
         #
         # If either check fails the table is being rewritten right now, so
         # wait briefly and take the whole capture again, for at most

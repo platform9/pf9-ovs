@@ -12,7 +12,10 @@
 # This runs the real ovs-save against a fake ovs-ofctl whose answers change
 # from one call to the next, and checks that ovs-save:
 #   1. takes the capture again when the flows refer to a group that the
-#      group dump does not have, and publishes the consistent one;
+#      group dump does not have, and publishes the consistent one - also
+#      when the missing group is only referred to by another group's
+#      bucket, or when what is missing is a tun_metadata mapping in the TLV
+#      map;
 #   2. takes the capture again when the flow table changed while it was
 #      being captured;
 #   3. leaves a bridge out of the snapshot, without failing and without
@@ -62,6 +65,7 @@ chmod +x "$FAKEBIN/ovs-vsctl" "$FAKEBIN/ovs-appctl"
 write_fake_ofctl() {
     cat > "$FAKEBIN/ovs-ofctl" <<EOF
 #!/bin/bash
+tlv_reply() { :; }
 $1
 bridge=
 for arg in "\$@"; do
@@ -76,7 +80,15 @@ count() {
 }
 case "\$*" in
     --version) echo "ovs-ofctl (Open vSwitch) 3.3.6" ;;
-    *dump-tlv-map*) exit 0 ;;
+    *dump-tlv-map*)
+        echo "NXT_TLV_TABLE_REPLY (OF1.5) (xid=0x2):"
+        echo " max option space=256 max fields=64"
+        echo " allocated option space=4"
+        echo
+        echo " mapping table:"
+        echo "  class  type  length  match field"
+        echo " ------  ----  ------  --------------"
+        tlv_reply "\$bridge" "\$(count tlv)" ;;
     *dump-meters*)
         echo "OFPST_METER_CONFIG reply (OF1.5) (xid=0x2):"
         meters_reply "\$bridge" "\$(count meters)" ;;
@@ -150,6 +162,67 @@ grep -q "group_id=2" "$(dump_file br0 groups)" \
     || fail "the published group dump still lacks group 2, which its flows use"
 echo "PASS: a capture whose flows use a group missing from the group dump" \
      "is taken again, and the consistent one is published."
+
+# --- 1b. The flows only use group 1, but group 1 is chained to group 2, ---
+# --- which the group dump does not have yet.                           ---
+GROUP_1_CHAINED=" group_id=1,type=all,bucket=bucket_id:0,actions=group:2"
+write_fake_ofctl '
+meters_reply() { :; }
+flows_reply() { echo "'"$FLOW_G1"'"; }
+groups_reply() {
+    echo "'"$GROUP_1_CHAINED"'"
+    [ "$2" -ge 2 ] && echo "'"$GROUP_2"'"
+    return 0
+}'
+run_save 30 br0
+[ "$save_rc" -eq 0 ] || fail "ovs-save exited $save_rc"
+[ "$(calls groups br0)" -eq 2 ] \
+    || fail "a group whose bucket refers to a missing group was accepted:" \
+            "group dump ran $(calls groups br0) time(s), expected 2"
+grep -q "group_id=2" "$(dump_file br0 groups)" \
+    || fail "the published group dump lacks group 2, which group 1 uses"
+echo "PASS: a group chained to a group missing from the group dump is" \
+     "detected too."
+
+run_save 0 br0
+if grep -q "br0" "$WORKDIR/restore.sh"; then
+    fail "br0 is in the restore script although group 1 is chained to a" \
+         "group its group dump does not contain"
+fi
+grep -q "groups \[2\]" "$WORKDIR/stderr" \
+    || fail "the diagnostic does not name the missing chained group"
+echo "PASS: and the bridge is left out if that never resolves."
+
+# --- 1c. The flows match tun_metadata0, but the TLV map does not have ---
+# --- the mapping yet: the map must be captured again, not reused.     ---
+FLOW_TUN=" cookie=0x3, table=0, priority=100,tun_metadata0=0x1 actions=drop"
+write_fake_ofctl '
+meters_reply() { :; }
+groups_reply() { :; }
+flows_reply() { echo "'"$FLOW_TUN"'"; }
+tlv_reply() {
+    [ "$2" -ge 2 ] && echo " 0x102   0x80       4  tun_metadata0"
+    return 0
+}'
+run_save 30 br0
+[ "$save_rc" -eq 0 ] || fail "ovs-save exited $save_rc"
+[ "$(calls tlv br0)" -eq 2 ] \
+    || fail "expected the TLV map to be captured twice, it was captured" \
+            "$(calls tlv br0) time(s)"
+grep -q "add-tlv-map br0 '{class=0x102,type=0x80,len=4}->tun_metadata0'" \
+        "$WORKDIR/restore.sh" \
+    || fail "the restore script does not carry the tun_metadata0 mapping" \
+            "its flows need"
+echo "PASS: a TLV map lacking a mapping the flows use is captured again."
+
+run_save 0 br0
+if grep -q "br0" "$WORKDIR/restore.sh"; then
+    fail "br0 is in the restore script although its flows use a" \
+         "tun_metadata field the TLV map does not contain"
+fi
+grep -q "tun_metadata fields \[0\]" "$WORKDIR/stderr" \
+    || fail "the diagnostic does not name the missing tun_metadata field"
+echo "PASS: and the bridge is left out if that never resolves."
 
 # --- 2. The flow table changes while it is being captured. ---
 write_fake_ofctl '

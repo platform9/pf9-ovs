@@ -124,18 +124,22 @@ dump_flows () {
         "$3.raw" > "$3.dump"
 }
 
-# missing_refs PREFIX FLOWS_FILE SED_EXPR DEFS_FILE
+# missing_refs PREFIX SED_EXPR DEFS_FILE REFS_FILE...
 #
-# Prints every numeric id that FLOWS_FILE refers to as PREFIX<id> (for
-# example "group:" or "meter:") and that DEFS_FILE does not define, where
-# SED_EXPR is a "sed -n" expression printing the id each line of DEFS_FILE
-# defines.  Prints nothing if every reference is satisfied.
+# Prints every numeric id that any REFS_FILE refers to as PREFIX<id> (for
+# example "group:", "meter:" or "tun_metadata") and that DEFS_FILE does not
+# define, where SED_EXPR is a "sed -n" expression printing the id each line
+# of DEFS_FILE defines.  Prints nothing if every reference is satisfied.
 missing_refs () {
-    grep -o "$1[0-9][0-9]*" "$2" | sed "s/^$1//" | LC_ALL=C sort -u \
-        > "$2.refs"
-    sed -n "$3" "$4" | LC_ALL=C sort -u > "$2.defs"
-    LC_ALL=C comm -23 "$2.refs" "$2.defs"
-    rm -f "$2.refs" "$2.defs"
+    refs_prefix=$1
+    defs_expr=$2
+    defs_file=$3
+    shift 3
+    grep -h -o "$refs_prefix[0-9][0-9]*" "$@" | sed "s/^$refs_prefix//" | \
+        LC_ALL=C sort -u > "$defs_file.refs"
+    sed -n "$defs_expr" "$defs_file" | LC_ALL=C sort -u > "$defs_file.defs"
+    LC_ALL=C comm -23 "$defs_file.refs" "$defs_file.defs"
+    rm -f "$defs_file.refs" "$defs_file.defs"
 }
 
 save_flows () {
@@ -188,27 +192,27 @@ save_flows () {
         # callers need (see ExecStop's "ovs-save ... > $tmp && mv" gate in
         # openvswitch-switch.ovs-vswitchd.service) instead of silently
         # publishing a plausible-looking but incomplete capture.
-        if ! ovs-ofctl dump-tlv-map ${bridge} -O $ofp_version \
-                > "$workdir/$bridge.tlv-map.raw"; then
-            echo "$0: dump-tlv-map failed for $bridge" >&2
-            exit 1
-        fi
 
-        # Meters, groups and flows are separate OpenFlow requests, so the
-        # three dumps are not one atomic snapshot: a controller that is
+        # The TLV map, meters, groups and flows are separate OpenFlow
+        # requests, so the four dumps are not one atomic snapshot: a controller that is
         # still (re)installing its tables while they are taken - which is
         # exactly what ovn-controller does for a moment after it restarts -
-        # can leave the flow dump referring to a group or meter the other
-        # dumps do not contain, and OVS then rejects the whole replace-flows
-        # bundle on restore (OFPBAC_BAD_OUT_GROUP, PCD-12749).  So:
+        # can leave the flow dump referring to a group, meter or
+        # tun_metadata field the other dumps do not contain, and OVS then
+        # rejects the whole replace-flows bundle on restore
+        # (OFPBAC_BAD_OUT_GROUP, PCD-12749).  So:
         #
-        #   - Flows are dumped first and groups/meters after them, so that
-        #     anything added in between only makes the group/meter dumps a
-        #     harmless superset of what the flows need.
+        #   - Flows are dumped first and the TLV map, meters and groups
+        #     after them, inside the retry loop, so that anything added in
+        #     between only makes those dumps a harmless superset of what
+        #     the flows need, and a retry never reuses a stale dump.
         #   - Flows are dumped a second time afterwards.  If the two flow
-        #     dumps are identical the table did not change while groups and
-        #     meters were read, which is as good as an atomic snapshot.
-        #   - Every group/meter the flows refer to must be in the dumps.
+        #     dumps are identical the table did not change while the other
+        #     dumps were read, which is as good as an atomic snapshot.
+        #   - Every group, meter and tun_metadata field the flows refer to
+        #     must be in the dumps, and so must every group that another
+        #     group's buckets refer to: a group chained to a missing group
+        #     passes the flow check but cannot be restored either.
         #
         # If either check fails the table is being rewritten right now, so
         # wait briefly and take the whole capture again, for at most
@@ -222,6 +226,12 @@ save_flows () {
         settle_deadline=$(($(date +%s) + ${OVS_SAVE_SETTLE_TIMEOUT:-5}))
         while :; do
             dump_flows "$bridge" "$ofp_version" "$workdir/$bridge.flows"
+
+            if ! ovs-ofctl dump-tlv-map ${bridge} -O $ofp_version \
+                    > "$workdir/$bridge.tlv-map.raw"; then
+                echo "$0: dump-tlv-map failed for $bridge" >&2
+                exit 1
+            fi
 
             # Meters require OpenFlow 1.3+ (see lib/ofp-meter.c).
             : > "$workdir/$bridge.meters.raw"
@@ -244,14 +254,23 @@ save_flows () {
 
             dump_flows "$bridge" "$ofp_version" "$workdir/$bridge.flows-check"
 
+            # Group references are collected from the flows and from the
+            # group dump itself (a bucket's "group:N" action; the dump's
+            # own "group_id=N" does not match the "group:" pattern).
             missing_groups=$(missing_refs 'group:' \
-                "$workdir/$bridge.flows.dump" \
                 's/^[[:space:]]*group_id=\([0-9][0-9]*\).*/\1/p' \
-                "$workdir/$bridge.groups.raw")
+                "$workdir/$bridge.groups.raw" \
+                "$workdir/$bridge.flows.dump" "$workdir/$bridge.groups.dump")
             missing_meters=$(missing_refs 'meter:' \
-                "$workdir/$bridge.flows.dump" \
                 's/^meter=\([0-9][0-9]*\).*/\1/p' \
-                "$workdir/$bridge.meters.raw")
+                "$workdir/$bridge.meters.raw" \
+                "$workdir/$bridge.flows.dump")
+            # dump-tlv-map prints one " <class> <type> <len> tun_metadataN"
+            # line per mapping.
+            missing_tlvs=$(missing_refs 'tun_metadata' \
+                's/^  *0x.*tun_metadata\([0-9][0-9]*\)[[:space:]]*$/\1/p' \
+                "$workdir/$bridge.tlv-map.raw" \
+                "$workdir/$bridge.flows.dump")
 
             LC_ALL=C sort "$workdir/$bridge.flows.dump" \
                 > "$workdir/$bridge.flows.sorted"
@@ -269,7 +288,7 @@ save_flows () {
                   "$workdir/$bridge.flows-check.dump"
 
             if [ $flows_stable = yes ] && [ -z "$missing_groups" ] \
-                    && [ -z "$missing_meters" ]; then
+                    && [ -z "$missing_meters" ] && [ -z "$missing_tlvs" ]; then
                 break
             fi
             if [ "$(date +%s)" -ge "$settle_deadline" ]; then
@@ -278,11 +297,13 @@ save_flows () {
             sleep "${OVS_SAVE_SETTLE_INTERVAL:-0.2}"
         done
 
-        if [ -n "$missing_groups" ] || [ -n "$missing_meters" ]; then
-            echo "$0: flows of $bridge still refer to" \
+        if [ -n "$missing_groups" ] || [ -n "$missing_meters" ] \
+                || [ -n "$missing_tlvs" ]; then
+            echo "$0: flows or groups of $bridge still refer to" \
                  "groups [$(echo $missing_groups)] /" \
-                 "meters [$(echo $missing_meters)] that the group/meter" \
-                 "dumps do not contain after" \
+                 "meters [$(echo $missing_meters)] /" \
+                 "tun_metadata fields [$(echo $missing_tlvs)] that the" \
+                 "group/meter/TLV map dumps do not contain after" \
                  "${OVS_SAVE_SETTLE_TIMEOUT:-5}s - this capture cannot be" \
                  "replayed, leaving $bridge out of the snapshot" >&2
             continue

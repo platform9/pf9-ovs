@@ -105,6 +105,43 @@ get_highest_ofp_version() {
             awk -F ',' '{ print (NF>0)? $(NF) : "OpenFlow14" }'
 }
 
+# dump_flows BRIDGE OFP_VERSION PREFIX
+#
+# Dumps BRIDGE's flows to PREFIX.raw and the replayable form of them to
+# PREFIX.dump.  Exits the script if the dump itself fails.
+dump_flows () {
+    if ! ovs-ofctl -O "$2" dump-flows --no-names --no-stats "$1" \
+            > "$3.raw"; then
+        echo "$0: dump-flows failed for $1" >&2
+        exit 1
+    fi
+    sed -e '/NXST_FLOW/d' \
+        -e '/OFPST_FLOW/d' \
+        -e 's/\(idle\|hard\)_age=[^,]*,//g' \
+        -e 's/igmp_type/tp_src/g' \
+        -e 's/igmp_code/tp_dst/g' \
+        -e 's/igmp/ip,nw_proto=2/g' \
+        "$3.raw" > "$3.dump"
+}
+
+# missing_refs PREFIX SED_EXPR DEFS_FILE REFS_FILE...
+#
+# Prints every numeric id that any REFS_FILE refers to as PREFIX<id> (for
+# example "group:", "meter:" or "tun_metadata") and that DEFS_FILE does not
+# define, where SED_EXPR is a "sed -n" expression printing the id each line
+# of DEFS_FILE defines.  Prints nothing if every reference is satisfied.
+missing_refs () {
+    refs_prefix=$1
+    defs_expr=$2
+    defs_file=$3
+    shift 3
+    grep -h -o "$refs_prefix[0-9][0-9]*" "$@" | sed "s/^$refs_prefix//" | \
+        LC_ALL=C sort -u > "$defs_file.refs"
+    sed -n "$defs_expr" "$defs_file" | LC_ALL=C sort -u > "$defs_file.defs"
+    LC_ALL=C comm -23 "$defs_file.refs" "$defs_file.defs"
+    rm -f "$defs_file.refs" "$defs_file.defs"
+}
+
 save_flows () {
     if (ovs-ofctl --version) > /dev/null 2>&1; then :; else
         echo "$0: ovs-ofctl not found in $PATH" >&2
@@ -122,16 +159,20 @@ save_flows () {
             ;;
     esac
 
-    # Without this, a failing command partway through the generated script
-    # (a bad add-meter, a rejected replace-flows bundle) is silently masked:
-    # the script has no error checking of its own, so it keeps going and the
-    # *last* command run - "rm -rf $workdir" below, which essentially always
-    # succeeds - becomes the exit status the caller sees, reporting a failed
-    # restore as a clean success. set -e makes the first real failure abort
-    # the script immediately, so that exit status (and the fact that
-    # $workdir is deliberately left behind on failure, unlike this cleanup
-    # on the success path, for post-mortem inspection) means what it says.
-    echo "set -e"
+    # The generated script restores each bridge in its own subshell and
+    # carries on to the next bridge when one fails, instead of one global
+    # "set -e" aborting at the first failure: a snapshot that cannot be
+    # replayed for one bridge (PCD-12749: br-int flows referring to a group
+    # the group dump did not contain) must not also leave every bridge after
+    # it in the list with nothing restored.  Within a bridge the first
+    # failing command still aborts that bridge ("set -e" in the subshell, so
+    # a rejected add-meter or bundle is not masked by a later command), and
+    # the script's exit status is non-zero if any bridge failed.  The
+    # subshell is deliberately a plain command followed by a separate "$?"
+    # test rather than "( ... ) || ...": errexit is ignored inside the left
+    # side of an AND-OR list, which would silently turn "set -e" off.
+    # $workdir is left behind on failure for post-mortem inspection.
+    echo "rc=0"
 
     workdir=$(mktemp -d "${TMPDIR:-/tmp}/ovs-save.XXXXXXXXXX")
     for bridge in "$@"; do
@@ -151,11 +192,145 @@ save_flows () {
         # callers need (see ExecStop's "ovs-save ... > $tmp && mv" gate in
         # openvswitch-switch.ovs-vswitchd.service) instead of silently
         # publishing a plausible-looking but incomplete capture.
-        if ! ovs-ofctl dump-tlv-map ${bridge} -O $ofp_version \
-                > "$workdir/$bridge.tlv-map.raw"; then
-            echo "$0: dump-tlv-map failed for $bridge" >&2
-            exit 1
+
+        # The TLV map, meters, groups and flows are separate OpenFlow
+        # requests, so the four dumps are not one atomic snapshot: a controller that is
+        # still (re)installing its tables while they are taken - which is
+        # exactly what ovn-controller does for a moment after it restarts -
+        # can leave the flow dump referring to a group, meter or
+        # tun_metadata field the other dumps do not contain, and OVS then
+        # rejects the whole replace-flows bundle on restore
+        # (OFPBAC_BAD_OUT_GROUP, PCD-12749).  So:
+        #
+        #   - Flows are dumped first and the TLV map, meters and groups
+        #     after them, inside the retry loop, so that anything added in
+        #     between only makes those dumps a harmless superset of what
+        #     the flows need, and a retry never reuses a stale dump.
+        #   - Flows are dumped a second time afterwards.  If the two flow
+        #     dumps differ, the table was certainly being rewritten while
+        #     the other dumps were read.
+        #   - Every group, meter and tun_metadata field the flows refer to
+        #     must be in the dumps, and so must every group that another
+        #     group's buckets refer to: a group chained to a missing group
+        #     passes the flow check but cannot be restored either.
+        #
+        # None of this makes the capture atomic. The dumps share no
+        # transaction, so identical flow dumps and resolved references only
+        # rule out the inconsistencies they can see: a change that is made
+        # and undone between the two flow dumps, or a group or meter whose
+        # contents change while the flows stay the same, goes unnoticed, and
+        # a capture taken part-way through a rewrite can be self-consistent
+        # and still incomplete. The checks make an unreplayable snapshot
+        # unlikely, not impossible. What makes that safe is the restore
+        # side: a snapshot that fails to replay is set aside and the daemon
+        # starts without it (see openvswitch-switch.ovs-vswitchd.service).
+        # A guaranteed-consistent capture would need the controller to hold
+        # its writes for the duration, or snapshot support inside
+        # ovs-vswitchd.
+        #
+        # If either check fails the table is being rewritten right now, so
+        # wait briefly and take the whole capture again, for at most
+        # OVS_SAVE_SETTLE_TIMEOUT seconds per bridge (the daemon is still
+        # running and forwarding while this waits - it costs time, not
+        # traffic).  After that: a capture that is self-consistent but was
+        # still changing is used anyway (possibly-incomplete flows beat no
+        # flows); a capture with dangling references cannot be replayed at
+        # all, so that bridge is left out of the snapshot and whatever owns
+        # its flows reprograms it after the restart.
+        settle_deadline=$(($(date +%s) + ${OVS_SAVE_SETTLE_TIMEOUT:-5}))
+        while :; do
+            dump_flows "$bridge" "$ofp_version" "$workdir/$bridge.flows"
+
+            if ! ovs-ofctl dump-tlv-map ${bridge} -O $ofp_version \
+                    > "$workdir/$bridge.tlv-map.raw"; then
+                echo "$0: dump-tlv-map failed for $bridge" >&2
+                exit 1
+            fi
+
+            # Meters require OpenFlow 1.3+ (see lib/ofp-meter.c).
+            : > "$workdir/$bridge.meters.raw"
+            if [ ${ofp_version#OpenFlow} -ge 13 ]; then
+                if ! ovs-ofctl -O $ofp_version dump-meters "$bridge" \
+                        > "$workdir/$bridge.meters.raw"; then
+                    echo "$0: dump-meters failed for $bridge" >&2
+                    exit 1
+                fi
+            fi
+
+            if ! ovs-ofctl -O $ofp_version dump-groups "$bridge" \
+                    > "$workdir/$bridge.groups.raw"; then
+                echo "$0: dump-groups failed for $bridge" >&2
+                exit 1
+            fi
+            sed -e '/^OFPST_GROUP_DESC/d' \
+                -e '/^NXST_GROUP_DESC/d' \
+                "$workdir/$bridge.groups.raw" > "$workdir/$bridge.groups.dump"
+
+            dump_flows "$bridge" "$ofp_version" "$workdir/$bridge.flows-check"
+
+            # Group references are collected from the flows and from the
+            # group dump itself (a bucket's "group:N" action; the dump's
+            # own "group_id=N" does not match the "group:" pattern).
+            missing_groups=$(missing_refs 'group:' \
+                's/^[[:space:]]*group_id=\([0-9][0-9]*\).*/\1/p' \
+                "$workdir/$bridge.groups.raw" \
+                "$workdir/$bridge.flows.dump" "$workdir/$bridge.groups.dump")
+            missing_meters=$(missing_refs 'meter:' \
+                's/^meter=\([0-9][0-9]*\).*/\1/p' \
+                "$workdir/$bridge.meters.raw" \
+                "$workdir/$bridge.flows.dump")
+            # dump-tlv-map prints one " <class> <type> <len> tun_metadataN"
+            # line per mapping.
+            missing_tlvs=$(missing_refs 'tun_metadata' \
+                's/^  *0x.*tun_metadata\([0-9][0-9]*\)[[:space:]]*$/\1/p' \
+                "$workdir/$bridge.tlv-map.raw" \
+                "$workdir/$bridge.flows.dump")
+
+            LC_ALL=C sort "$workdir/$bridge.flows.dump" \
+                > "$workdir/$bridge.flows.sorted"
+            LC_ALL=C sort "$workdir/$bridge.flows-check.dump" \
+                > "$workdir/$bridge.flows-check.sorted"
+            if cmp -s "$workdir/$bridge.flows.sorted" \
+                      "$workdir/$bridge.flows-check.sorted"; then
+                flows_stable=yes
+            else
+                flows_stable=no
+            fi
+            rm -f "$workdir/$bridge.flows.sorted" \
+                  "$workdir/$bridge.flows-check.sorted" \
+                  "$workdir/$bridge.flows-check.raw" \
+                  "$workdir/$bridge.flows-check.dump"
+
+            if [ $flows_stable = yes ] && [ -z "$missing_groups" ] \
+                    && [ -z "$missing_meters" ] && [ -z "$missing_tlvs" ]; then
+                break
+            fi
+            if [ "$(date +%s)" -ge "$settle_deadline" ]; then
+                break
+            fi
+            sleep "${OVS_SAVE_SETTLE_INTERVAL:-0.2}"
+        done
+
+        if [ -n "$missing_groups" ] || [ -n "$missing_meters" ] \
+                || [ -n "$missing_tlvs" ]; then
+            echo "$0: flows or groups of $bridge still refer to" \
+                 "groups [$(echo $missing_groups)] /" \
+                 "meters [$(echo $missing_meters)] /" \
+                 "tun_metadata fields [$(echo $missing_tlvs)] that the" \
+                 "group/meter/TLV map dumps do not contain after" \
+                 "${OVS_SAVE_SETTLE_TIMEOUT:-5}s - this capture cannot be" \
+                 "replayed, leaving $bridge out of the snapshot" >&2
+            continue
         fi
+        if [ $flows_stable = no ]; then
+            echo "$0: flow table of $bridge was still changing after" \
+                 "${OVS_SAVE_SETTLE_TIMEOUT:-5}s - saving it as captured," \
+                 "it may be incomplete" >&2
+        fi
+
+        echo "("
+        echo "set -e"
+
         printf "%s" "ovs-ofctl -O $ofp_version add-tlv-map ${bridge} '"
         awk '/^  *0x/ {if (cnt != 0) printf ","; \
              cnt++;printf "{class="$1",type="$2",len="$3"}->"$4}' \
@@ -170,48 +345,40 @@ save_flows () {
         # ofproto_check_ofpacts()). So meters are restored first, as
         # individual non-bundled add-meter commands - one per dumped meter,
         # since ovs-ofctl has no file-based bulk add-meters command like
-        # add-groups/replace-flows. Meters require OpenFlow 1.3+ (see
-        # lib/ofp-meter.c), a stricter floor than groups/flows' 1.4 bundle
-        # gate just below, so this is gated separately.
-        if [ ${ofp_version#OpenFlow} -ge 13 ]; then
-            if ! ovs-ofctl -O $ofp_version dump-meters "$bridge" \
-                    > "$workdir/$bridge.meters.raw"; then
-                echo "$0: dump-meters failed for $bridge" >&2
-                exit 1
-            fi
-            # dump-meters prints one "meter=<id> <flags> bands=" header line
-            # per meter, followed by one "type=... rate=..." line per band -
-            # the bands are *not* on the header line. Grepping for just the
-            # "^meter=" lines (as this used to) threw every band away, always
-            # emitting a bandless "add-meter ... bands=" - OVS rejects that
-            # outright for having no bands, so the meter was never actually
-            # recreated and any flow referencing it then failed too. This
-            # instead buffers each meter's header line together with every
-            # following "type=" line up to the next "meter=" line (or EOF),
-            # joining the header directly to the first band and comma-joining
-            # any further bands - the syntax add-meter expects for multiple
-            # bands on one meter.
-            awk '
-                /^meter=/ {
-                    if (meter != "") print meter
-                    meter = $0
-                    first = 1
-                    next
-                }
-                /^type=/ {
-                    if (meter == "") next
-                    if (first) { meter = meter $0; first = 0 }
-                    else { meter = meter "," $0 }
-                    next
-                }
-                END { if (meter != "") print meter }
-            ' "$workdir/$bridge.meters.raw" | \
-                while IFS= read -r meter_line; do
-                    printf "%s" "ovs-ofctl -O $ofp_version add-meter ${bridge} '"
-                    printf '%s' "$meter_line"
-                    echo "'"
-                done
-        fi
+        # add-groups/replace-flows.
+        #
+        # dump-meters prints one "meter=<id> <flags> bands=" header line
+        # per meter, followed by one "type=... rate=..." line per band -
+        # the bands are *not* on the header line. Grepping for just the
+        # "^meter=" lines (as this used to) threw every band away, always
+        # emitting a bandless "add-meter ... bands=" - OVS rejects that
+        # outright for having no bands, so the meter was never actually
+        # recreated and any flow referencing it then failed too. This
+        # instead buffers each meter's header line together with every
+        # following "type=" line up to the next "meter=" line (or EOF),
+        # joining the header directly to the first band and comma-joining
+        # any further bands - the syntax add-meter expects for multiple
+        # bands on one meter.
+        awk '
+            /^meter=/ {
+                if (meter != "") print meter
+                meter = $0
+                first = 1
+                next
+            }
+            /^type=/ {
+                if (meter == "") next
+                if (first) { meter = meter $0; first = 0 }
+                else { meter = meter "," $0 }
+                next
+            }
+            END { if (meter != "") print meter }
+        ' "$workdir/$bridge.meters.raw" | \
+            while IFS= read -r meter_line; do
+                printf "%s" "ovs-ofctl -O $ofp_version add-meter ${bridge} '"
+                printf '%s' "$meter_line"
+                echo "'"
+            done
 
         # If possible use OpenFlow 1.4 atomic bundle txn for flows and groups
         [ ${ofp_version#OpenFlow} -ge 14 ] && bundle=" --bundle" || bundle=""
@@ -222,29 +389,12 @@ save_flows () {
         echo "ovs-ofctl -O $ofp_version replace-flows ${bridge} \
               \"$workdir/$bridge.flows.dump\" ${bundle}"
 
-        if ! ovs-ofctl -O $ofp_version dump-groups "$bridge" \
-                > "$workdir/$bridge.groups.raw"; then
-            echo "$0: dump-groups failed for $bridge" >&2
-            exit 1
-        fi
-        sed -e '/^OFPST_GROUP_DESC/d' \
-            -e '/^NXST_GROUP_DESC/d' \
-            "$workdir/$bridge.groups.raw" > "$workdir/$bridge.groups.dump"
-
-        if ! ovs-ofctl -O $ofp_version dump-flows --no-names --no-stats "$bridge" \
-                > "$workdir/$bridge.flows.raw"; then
-            echo "$0: dump-flows failed for $bridge" >&2
-            exit 1
-        fi
-        sed -e '/NXST_FLOW/d' \
-            -e '/OFPST_FLOW/d' \
-            -e 's/\(idle\|hard\)_age=[^,]*,//g' \
-            -e 's/igmp_type/tp_src/g' \
-            -e 's/igmp_code/tp_dst/g' \
-            -e 's/igmp/ip,nw_proto=2/g' \
-            "$workdir/$bridge.flows.raw" > "$workdir/$bridge.flows.dump"
+        echo ")"
+        echo "[ \$? -eq 0 ] || {" \
+             "echo \"flow restore failed for bridge $bridge\" >&2; rc=1; }"
     done
-    echo "rm -rf \"$workdir\""
+    echo "if [ \$rc -eq 0 ]; then rm -rf \"$workdir\"; fi"
+    echo "[ \$rc -eq 0 ]"
 }
 
 while [ $# -ne 0 ]

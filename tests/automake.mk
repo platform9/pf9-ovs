@@ -335,6 +335,7 @@ EXTRA_DIST += tests/run-oftest
 # not part of the Autotest testsuite above).
 EXTRA_DIST += tests/ovs-lib-restart-exit-code-test.sh tests/ovs-save-meters-test.sh \
 	tests/ovs-save-dump-failure-test.sh \
+	tests/ovs-save-inconsistent-snapshot-test.sh \
 	tests/ovs-vswitchd-service-restore-failure-test.sh \
 	tests/ovs-vswitchd-service-save-capture-failure-test.sh \
 	tests/ovs-vswitchd-service-arm-wait-failure-test.sh \

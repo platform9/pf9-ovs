@@ -403,6 +403,94 @@ AT_CHECK([ovs-ofctl -O OpenFlow13 del-meters br0])
 OVS_VSWITCHD_STOP
 AT_CLEANUP
 
+dnl Two meters applied one after the other are a dual token bucket: the meter
+dnl with the high rate and the small burst bounds the peak rate, the one with
+dnl the low rate and the large burst bounds the average rate.  OVN relies on
+dnl this for QoS rules that carry a peak rate.  The two limits cannot share a
+dnl meter, because the kernel datapath takes only one band per meter, and they
+dnl cannot share a flow either, because a flow takes only one meter, so OVN
+dnl applies them in two consecutive tables.  Pin down that a packet has to
+dnl pass both meters and that each meter counts its own drops.
+AT_SETUP([dpif-netdev - meters - peak and average meters in a pipeline])
+OVS_VSWITCHD_START(
+  [set bridge br0 protocols=OpenFlow10,OpenFlow13,OpenFlow15 -- \
+   add-port br0 p1 -- set interface p1 type=dummy ofport_request=1 -- \
+   add-port br0 p7 -- set interface p7 type=dummy ofport_request=7 --])
+
+dnl Meter 1 is the peak: 4 kbps with a 1000 bit bucket.  Meter 2 is the
+dnl average: 1 kbps with a 2000 bit bucket.  The peak meter comes first, so
+dnl that a packet it drops does not use up any of the average burst.  The
+dnl test packets are 60 bytes, that is 480 bits each.
+AT_CHECK([ovs-ofctl -O OpenFlow15 add-meter br0 'meter=1 kbps burst stats bands=type=drop rate=4 burst_size=1'])
+AT_CHECK([ovs-ofctl -O OpenFlow15 add-meter br0 'meter=2 kbps burst stats bands=type=drop rate=1 burst_size=2'])
+AT_CHECK([ovs-ofctl -O OpenFlow15 add-flow br0 'table=0,in_port=7 actions=meter:1,resubmit(,1)'])
+AT_CHECK([ovs-ofctl -O OpenFlow15 add-flow br0 'table=1,in_port=7 actions=meter:2,output:1'])
+
+dnl Two meters in one flow are refused, which is why there are two tables.
+AT_CHECK([ovs-ofctl -O OpenFlow15 add-flow br0 'table=2,in_port=7 actions=meter:1,meter:2,output:1'], [1], [], [dnl
+ovs-ofctl: duplicate meter instruction not allowed, for OpenFlow 1.1+ compatibility
+])
+ovs-appctl time/stop
+
+send_three() {
+    for i in 1 2 3; do
+      AT_CHECK(
+        [ovs-appctl netdev-dummy/receive p7 \
+           'in_port(7),packet_type(ns=0,id=0),eth(src=50:54:00:00:00:09,dst=50:54:00:00:00:0a),eth_type(0x0800),ipv4(src=10.0.0.2,dst=10.0.0.1,proto=1,tos=0,ttl=64,frag=no),icmp(type=8,code=0)' --len 60])
+    done
+}
+
+dnl Both buckets start full.
+ovs-appctl time/warp 5000
+
+dnl Each round sends three packets.  The peak bucket only has room for two
+dnl (1000 - 2 * 480 = 40 bits left), so the third one is dropped by the peak
+dnl meter and never reaches the average meter.  Each 250 ms refills the peak
+dnl bucket (40 + 1000, capped at 1000 bits) but adds just 250 bits to the
+dnl average one.  For the first two rounds the average bucket still has
+dnl credit, so it is the peak meter alone that limits the sender:
+dnl   round 1: average 2000 - 2 * 480 = 1040 bits left
+dnl   round 2: average 1040 + 250 - 2 * 480 = 330 bits left
+send_three
+ovs-appctl time/warp 250
+send_three
+AT_CHECK([ovs-ofctl -O OpenFlow15 meter-stats br0 | strip_timers], [0], [dnl
+OFPST_METER reply (OF1.5) (xid=0x2):
+meter:1 flow_count:1 packet_in_count:6 byte_in_count:360 duration:0.0s bands:
+0: packet_count:2 byte_count:120
+
+meter:2 flow_count:1 packet_in_count:4 byte_in_count:240 duration:0.0s bands:
+0: packet_count:0 byte_count:0
+])
+
+dnl Now the burst runs out.
+dnl   round 3: the average bucket holds 330 + 250 = 580 bits, enough for one
+dnl            packet (100 bits left); the second one is dropped by the
+dnl            average meter and the third one by the peak meter.
+dnl   round 4: the average bucket holds 100 + 250 = 350 bits, less than one
+dnl            packet; the two packets that pass the peak meter are dropped
+dnl            by the average meter.
+ovs-appctl time/warp 250
+send_three
+ovs-appctl time/warp 250
+send_three
+AT_CHECK([ovs-ofctl -O OpenFlow15 meter-stats br0 | strip_timers], [0], [dnl
+OFPST_METER reply (OF1.5) (xid=0x2):
+meter:1 flow_count:1 packet_in_count:12 byte_in_count:720 duration:0.0s bands:
+0: packet_count:4 byte_count:240
+
+meter:2 flow_count:1 packet_in_count:8 byte_in_count:480 duration:0.0s bands:
+0: packet_count:3 byte_count:180
+])
+
+dnl Five of the twelve packets got through, seven were dropped.
+AT_CHECK([ovs-appctl coverage/read-counter datapath_drop_meter], [0], [dnl
+7
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
 m4_define([DPIF_NETDEV_FLOW_HW_OFFLOAD],
   [AT_SETUP([dpif-netdev - partial hw offload - $1])
    OVS_VSWITCHD_START(

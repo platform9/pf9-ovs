@@ -284,6 +284,42 @@ grep -q "meters \[7\]" "$WORKDIR/stderr" \
     || fail "the diagnostic does not name the missing meter"
 echo "PASS: a missing meter is detected the same way."
 
+# --- 3c. A pair of meters needs both of them. ---
+# OVN programs a QoS rule that has a peak rate as two meters, a peak and an
+# average one, applied by two flows in consecutive tables. Restoring only
+# one of the two would fail the replay of the whole bridge.
+write_fake_ofctl '
+meters_reply() {
+    echo "meter=7 kbps burst stats bands="
+    echo "type=drop rate=4000 burst_size=600"
+    echo
+    [ "$1" = br1 ] || return 0
+    echo "meter=8 kbps burst stats bands="
+    echo "type=drop rate=1000 burst_size=800"
+}
+groups_reply() { :; }
+flows_reply() {
+    echo " cookie=0x1, table=18, priority=100 actions=meter:7,resubmit(,19)"
+    echo " cookie=0x2, table=19, priority=100 actions=meter:8,resubmit(,20)"
+}'
+run_save 0 br0 br1
+[ "$save_rc" -eq 0 ] || fail "ovs-save exited $save_rc"
+if grep -q "br0" "$WORKDIR/restore.sh"; then
+    fail "br0 is in the restore script although the meter dump lacks one" \
+         "meter of the pair its flows use"
+fi
+grep -q "meters \[8\]" "$WORKDIR/stderr" \
+    || fail "the diagnostic does not name the missing second meter"
+grep -qF "add-meter br1 'meter=7 kbps burst stats bands=type=drop rate=4000 burst_size=600'" \
+    "$WORKDIR/restore.sh" \
+    || fail "the first meter of the pair is not restored"
+grep -qF "add-meter br1 'meter=8 kbps burst stats bands=type=drop rate=1000 burst_size=800'" \
+    "$WORKDIR/restore.sh" \
+    || fail "the second meter of the pair is not restored"
+grep -q "replace-flows br1" "$WORKDIR/restore.sh" \
+    || fail "br1, which has both meters, is missing from the restore script"
+echo "PASS: a peak and an average meter are restored only as a pair."
+
 # --- 4. Self-consistent, but never stops changing. ---
 write_fake_ofctl '
 meters_reply() { :; }

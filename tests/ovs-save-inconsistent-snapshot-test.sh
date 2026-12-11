@@ -286,8 +286,9 @@ echo "PASS: a missing meter is detected the same way."
 
 # --- 3c. A pair of meters needs both of them. ---
 # OVN programs a QoS rule that has a peak rate as two meters, a peak and an
-# average one, applied by two flows in consecutive tables. Restoring only
-# one of the two would fail the replay of the whole bridge.
+# average one, applied by two flows, the first of which resubmits to the
+# second. Restoring only one of the two would fail the replay of the whole
+# bridge.
 write_fake_ofctl '
 meters_reply() {
     echo "meter=7 kbps burst stats bands="

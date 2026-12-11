@@ -409,8 +409,9 @@ dnl the low rate and the large burst bounds the average rate.  OVN relies on
 dnl this for QoS rules that carry a peak rate.  The two limits cannot share a
 dnl meter, because the kernel datapath takes only one band per meter, and they
 dnl cannot share a flow either, because a flow takes only one meter, so OVN
-dnl applies them in two consecutive tables.  Pin down that a packet has to
-dnl pass both meters and that each meter counts its own drops.
+dnl applies them in two flows, the first of which resubmits to the second.
+dnl Pin down that a packet has to pass both meters and that each meter counts
+dnl its own drops.
 AT_SETUP([dpif-netdev - meters - peak and average meters in a pipeline])
 OVS_VSWITCHD_START(
   [set bridge br0 protocols=OpenFlow10,OpenFlow13,OpenFlow15 -- \
@@ -426,7 +427,7 @@ AT_CHECK([ovs-ofctl -O OpenFlow15 add-meter br0 'meter=2 kbps burst stats bands=
 AT_CHECK([ovs-ofctl -O OpenFlow15 add-flow br0 'table=0,in_port=7 actions=meter:1,resubmit(,1)'])
 AT_CHECK([ovs-ofctl -O OpenFlow15 add-flow br0 'table=1,in_port=7 actions=meter:2,output:1'])
 
-dnl Two meters in one flow are refused, which is why there are two tables.
+dnl Two meters in one flow are refused, which is why there are two flows.
 AT_CHECK([ovs-ofctl -O OpenFlow15 add-flow br0 'table=2,in_port=7 actions=meter:1,meter:2,output:1'], [1], [], [dnl
 ovs-ofctl: duplicate meter instruction not allowed, for OpenFlow 1.1+ compatibility
 ])
